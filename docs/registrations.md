@@ -5,7 +5,7 @@ The purpose of cryptographically registering assets is to establish immutable pr
 
 - You have the Starling CLI tool installed (`starling` binary)
 - You have added your asset to the Authenticated Attributes database
-- The asset has both `media_type` and `sha256` attributes (required for registration)
+- The asset has `media_type`, `sha256` and `time_created` attributes (required for registration). `time_created` may be empty for some ProofMode assets, see [below](#proofmode-assets-without-a-creation-time)
 
 ## Basic Registration Command
 The basic format of the registration command is:
@@ -41,6 +41,26 @@ Testnet registrations are not logged in the Authenticated Attributes database, m
    ```
    starling file register --on numbers --testnet bafybeibqzv26nf3i5lzwjooqqoowe3krgynsaeamwu6sqrkjsumel7crsm
    ```
+
+## ProofMode assets without a creation time
+
+Some ProofMode files have no `File Created` value, so their `time_created` attribute is an empty
+string. For these assets, `register` uses the `Proof Generated` time from the encrypted `proofmode`
+attribute instead. This is when the proof was made, not necessarily when the file was created, so
+the registration says where the time came from:
+
+```json
+"assetTimestampCreated": 1752661800,
+"custom": {
+  "assetTimestampCreatedSource": "ProofMode: Proof Generated"
+}
+```
+
+No other data from the `proofmode` attribute is published by this fallback.
+
+No extra flag is needed, as the encryption key is looked up automatically. But the key has to exist
+in the configured `enc_keys` directory, so run the command on the server. If there is no usable
+`Proof Generated` time, the command fails before anything is submitted.
 
 ## Verification
 
