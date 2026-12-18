@@ -11,7 +11,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/starlinglab/integrity-v2/aa"
 	"github.com/starlinglab/integrity-v2/config"
@@ -52,10 +51,7 @@ func Run(args []string) error {
 
 	cid := fs.Arg(0)
 
-	// Chains registered through the Numbers Protocol API; everything else
-	// (currently just cardano) has its own registration path.
-	numbersChains := []string{"numbers", "avalanche", "ethereum", "polygon"}
-	isNumbers := slices.Contains(numbersChains, chain)
+	isNumbers := isNumbersChain(chain)
 	if !isNumbers && chain != chainCardano {
 		return fmt.Errorf("invalid chain name")
 	}
@@ -85,80 +81,17 @@ func Run(args []string) error {
 		}
 	}
 
-	requestData := map[string]any{
-		"assetCid":     cid,
-		"assetCreator": "Starling Lab",
-		"testnet":      testnet,
-	}
-
-	// The Numbers Protocol API selects the target chain via nftChainID.
-	// https://docs.numbersprotocol.io/developers/commit-asset-history/support-status/
-	if isNumbers {
-		var chainID int
-		switch chain {
-		case "numbers":
-			chainID = 10507
-		case "avalanche":
-			chainID = 43114
-		case "ethereum":
-			chainID = 1
-		case "polygon":
-			chainID = 137
-		}
-		requestData["nftChainID"] = chainID
-	}
-
 	var attrNames []string
 	if include != "" {
 		attrNames = strings.Split(include, ",")
-		metadata := make(map[string]any)
-		for _, attr := range attrNames {
-			var err error
-			metadata[attr], err = getAttValue(cid, attr)
-			if err != nil {
-				return err
-			}
-		}
-		requestData["custom"] = metadata
 	}
-
-	// Required fields
-
-	requestData["encodingFormat"], err = getAttValue(cid, "media_type")
-	if err != nil {
-		return err
-	}
-	requestData["assetSha256"], err = getAttValue(cid, "sha256")
-	if err != nil {
-		return err
-	}
-
-	tmp, err := getAttValue(cid, "time_created")
-	if err != nil {
-		return err
-	}
-	timeCreated, ok := tmp.(string)
-	if !ok {
-		return fmt.Errorf("schema error: time_created is not a string")
-	}
-	tmp2, err := time.Parse(time.RFC3339, timeCreated)
-	if err != nil {
-		return fmt.Errorf("schema error: time_created is not RFC3339: %w", err)
-	}
-	requestData["assetTimestampCreated"] = tmp2.Unix()
-
-	// Optional fields
 
 	conf := config.GetConfig()
-	if conf.Numbers.NftContractAddress != "" {
-		requestData["nftContractAddress"] = conf.Numbers.NftContractAddress
+	readKey := func(cid, attr string) ([]byte, error) {
+		return readEncKey(conf.Dirs.EncKeys, cid, attr)
 	}
-	requestData["abstract"], err = getAttValue(cid, "description")
-	if err != nil && !errors.Is(err, aa.ErrNotFound) {
-		return err
-	}
-	requestData["headline"], err = getAttValue(cid, "name")
-	if err != nil && !errors.Is(err, aa.ErrNotFound) {
+	requestData, err := buildRequestData(cid, attrNames, conf.Numbers.NftContractAddress, aa.GetAttestation, readKey)
+	if err != nil {
 		return err
 	}
 
@@ -208,6 +141,94 @@ func Run(args []string) error {
 	fmt.Println("Success.")
 	fmt.Println("Logged registration to AuthAttr under the attribute 'registrations'.")
 	return nil
+}
+
+// isNumbersChain reports whether the chain is registered through the Numbers Protocol API;
+// everything else (currently just cardano) has its own registration path.
+func isNumbersChain(chain string) bool {
+	return slices.Contains([]string{"numbers", "avalanche", "ethereum", "polygon"}, chain)
+}
+
+// buildRequestData creates the registration payload for the asset. Nothing is submitted.
+func buildRequestData(
+	cid string, attrNames []string, nftContractAddress string, getAtt attGetter, readKey keyReader,
+) (map[string]any, error) {
+	requestData := map[string]any{
+		"assetCid":     cid,
+		"assetCreator": "Starling Lab",
+		"testnet":      testnet,
+	}
+
+	// The Numbers Protocol API selects the target chain via nftChainID.
+	// https://docs.numbersprotocol.io/developers/commit-asset-history/support-status/
+	if isNumbersChain(chain) {
+		var chainID int
+		switch chain {
+		case "numbers":
+			chainID = 10507
+		case "avalanche":
+			chainID = 43114
+		case "ethereum":
+			chainID = 1
+		case "polygon":
+			chainID = 137
+		}
+		requestData["nftChainID"] = chainID
+	}
+
+	if len(attrNames) > 0 {
+		metadata := make(map[string]any)
+		for _, attr := range attrNames {
+			var err error
+			metadata[attr], err = getAttValue(getAtt, cid, attr)
+			if err != nil {
+				return nil, err
+			}
+		}
+		requestData["custom"] = metadata
+	}
+
+	// Required fields
+
+	var err error
+	requestData["encodingFormat"], err = getAttValue(getAtt, cid, "media_type")
+	if err != nil {
+		return nil, err
+	}
+	requestData["assetSha256"], err = getAttValue(getAtt, cid, "sha256")
+	if err != nil {
+		return nil, err
+	}
+
+	timeCreated, timeSource, err := resolveTimeCreated(cid, getAtt, readKey)
+	if err != nil {
+		return nil, err
+	}
+	requestData["assetTimestampCreated"] = timeCreated
+	if timeSource != "" {
+		custom, ok := requestData["custom"].(map[string]any)
+		if !ok {
+			custom = make(map[string]any)
+			requestData["custom"] = custom
+		}
+		custom[timestampSourceKey] = timeSource
+	}
+
+	// Optional fields
+
+	if nftContractAddress != "" {
+		requestData["nftContractAddress"] = nftContractAddress
+	}
+	requestData["abstract"], err = getAttValue(getAtt, cid, "description")
+	if err != nil && !errors.Is(err, aa.ErrNotFound) {
+		return nil, err
+	}
+	requestData["headline"], err = getAttValue(getAtt, cid, "name")
+	if err != nil && !errors.Is(err, aa.ErrNotFound) {
+		return nil, err
+	}
+
+	return requestData, nil
 }
 
 func numbersRegister(requestBytes []byte) (*numbersCommitResp, error) {
@@ -269,8 +290,8 @@ type aaRegistration struct {
 	Data  any      `cbor:"data"`
 }
 
-func getAttValue(cid string, attr string) (any, error) {
-	att, err := aa.GetAttestation(cid, attr, aa.GetAttOpts{})
+func getAttValue(getAtt attGetter, cid string, attr string) (any, error) {
+	att, err := getAtt(cid, attr, aa.GetAttOpts{})
 	if err != nil {
 		return nil, fmt.Errorf("error getting attestation '%s': %w", attr, err)
 	}
